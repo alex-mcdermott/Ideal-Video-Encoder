@@ -1,4 +1,4 @@
-# Ideal Video Encoder - WPF GUI (Windows 11 style)
+﻿# Ideal Video Encoder - WPF GUI (Windows 11 style)
 # https://github.com/alex-mcdermott/Ideal-Video-Encoder
 # SPDX-License-Identifier: GPL-3.0-or-later
 # -------------------------------------------------------------------------------------------
@@ -286,10 +286,23 @@ $CoreScript = {
         }
     }
 
-    # Video encoder arguments for either codec: CRF, optional VBV cap (Mbps), grain level, 10-bit 4:2:0.
+    # Chroma subsampling for the output: '420', '422' or '444'. 'source' follows the clip (4:2:2 from most recent
+    # cameras; RGB counts as 4:4:4). SVT-AV1 only encodes 4:2:0.
+    function Resolve-Chroma([string]$chroma, [string]$codec, [string]$path) {
+        if ($codec -eq 'av1') { return '420' }
+        if ($chroma -eq 'source') {
+            $pf = Invoke-Hidden 'ffprobe' @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=pix_fmt', '-of', 'default=nw=1:nk=1', $path) | Select-Object -First 1
+            if ($pf -match '444|gbr|rgb') { return '444' } elseif ($pf -match '422') { return '422' } else { return '420' }
+        }
+        if ($chroma -eq '422' -or $chroma -eq '444') { return $chroma }
+        return '420'
+    }
+    function Format-Chroma([string]$chroma) { "4:{0}:{1}" -f $chroma[1], $chroma[2] }
+
+    # Video encoder arguments for either codec: CRF, optional VBV cap (Mbps), grain level, 10-bit, chroma ('420' etc.).
     # HEVC: x265 preset slow. AV1: SVT-AV1 with tune=0 (visual quality); grain uses AV1 film-grain synthesis,
     # which re-creates grain at playback instead of spending bits on it.
-    function Get-VideoCodecArgs([string]$codec, [int]$crf, [double]$cap, [int]$grain, [int]$width = 0, [int]$height = 0){
+    function Get-VideoCodecArgs([string]$codec, [int]$crf, [double]$cap, [int]$grain, [int]$width = 0, [int]$height = 0, [string]$chroma = '420'){
         $inv = [System.Globalization.CultureInfo]::InvariantCulture
         $vbv = @()
         if ($cap -gt 0) { $vbv = @('-maxrate', ($cap.ToString($inv) + 'M'), '-bufsize', (($cap * 2).ToString($inv) + 'M')) }
@@ -301,7 +314,8 @@ $CoreScript = {
             $preset = if ($width -gt 4096 -or $height -gt 2304) { 5 } else { 4 }
             return @('-c:v', 'libsvtav1', '-preset', "$preset", '-crf', "$crf") + $vbv + @('-svtav1-params', $p, '-pix_fmt', 'yuv420p10le')
         }
-        return @('-c:v', 'libx265', '-preset', 'slow', '-crf', "$crf") + $vbv + (Get-X265Args $grain) + @('-pix_fmt', 'yuv420p10le', '-tag:v', 'hvc1')
+        if ($chroma -ne '422' -and $chroma -ne '444') { $chroma = '420' }
+        return @('-c:v', 'libx265', '-preset', 'slow', '-crf', "$crf") + $vbv + (Get-X265Args $grain) + @('-pix_fmt', "yuv$($chroma)p10le", '-tag:v', 'hvc1')
     }
 
     # Rough HEVC-CRF -> SVT-AV1-CRF equivalence (similar VMAF), used by Auto CRF and as the AV1 default.
@@ -524,7 +538,7 @@ $CoreScript = {
             $a = @('-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-ss', (Format-Num $start '0.000'), '-t', (Format-Num $clip.SegLen '0.000'), '-i', $clip.Path)
             if ($clip.Vf.Count) { $a += '-vf', ($clip.Vf -join ',') }
             $a += '-an', '-fps_mode', 'passthrough'
-            $a += Get-VideoCodecArgs $codec $crf $cap $clip.Grain $clip.W $clip.H
+            $a += Get-VideoCodecArgs $codec $crf $cap $clip.Grain $clip.W $clip.H $clip.Chroma
             $a += '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv', $out
             [void](Invoke-FfmpegChecked $a $Sync)
 
@@ -586,7 +600,8 @@ $CoreScript = {
         if ($Opt.Speed) { $vf += Get-SpeedFilters ([double]$Opt.Speed) $file }
         # A LUT leaves RGB; convert the reference the way the encoder does (BT.709, limited)
         $refTail = if ($Opt.LutPath) { @('scale=out_color_matrix=bt709:out_range=tv') } else { @() }
-        $clip = @{ Id = $Id; Path = $file; Starts = $starts; SegLen = $segLen; Vf = $vf; RefTail = $refTail; Grain = $grain; W = [int]$info['width']; H = [int]$info['height'] }
+        $clip = @{ Id = $Id; Path = $file; Starts = $starts; SegLen = $segLen; Vf = $vf; RefTail = $refTail; Grain = $grain; W = [int]$info['width']; H = [int]$info['height']
+                  Chroma = (Resolve-Chroma $Opt.Chroma $Opt.Codec $file) }
 
         $points = @{}
         $state = @{ Evals = 0; Max = 7 }
@@ -794,6 +809,8 @@ $WorkerScript = {
             $vbvText   = if ($capUse -gt 0) { $capUse.ToString($inv) + "M" } else { 'off' }
             $evText    = $Opt.Exposure.ToString('+0.0;-0.0;0.0', $inv)
             $detailBase = "$($Opt.CodecName) CRF $crfText $dot Grain $grainText"
+            $chroma = Resolve-Chroma $Opt.Chroma $Opt.Codec $file
+            if ($chroma -ne '420') { $detailBase += " $dot $(Format-Chroma $chroma)" }
             if ($capUse -gt 0) { $detailBase += " $dot cap $($capUse.ToString($inv)) Mbps" }
             if ($Opt.Exposure -ne 0) { $detailBase += " $dot $evText EV" }
 
@@ -865,7 +882,7 @@ $WorkerScript = {
 
             # Constrained VBR when capped: CRF quality target, VBV caps peaks (buffer = 2x max rate)
             $size = Get-VideoSize $file
-            $ffArgs += Get-VideoCodecArgs $Opt.Codec $crf $capUse $grain $size[0] $size[1]
+            $ffArgs += Get-VideoCodecArgs $Opt.Codec $crf $capUse $grain $size[0] $size[1] $chroma
             $ffArgs += $audioArgs
             $ffArgs += "-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-color_range","tv","-movflags","+faststart"
             $ffArgs += $outPath
@@ -1020,7 +1037,7 @@ $WorkerScript = {
             $origBitrate = (Invoke-Hidden 'ffprobe' @('-v','error','-select_streams','v:0','-show_entries','stream=bit_rate','-of','default=nk=1:nw=1', $file)) -as [double]
             $ratio = 0; if ($origSizeMB -gt 0) { $ratio = [math]::Round((1 - ($newSizeMB / $origSizeMB)) * 100, 1) }
             $rangeStr = if ($isFull) { 'full' } else { 'video' }
-            $notes = "Codec=$($Opt.CodecName) ISO=$iso FLog2=$isFlog2 Range=$rangeStr EV=$evText VBV=$vbvText Speed=$(Format-Num $speed '0.###')x Audio=$audioText"
+            $notes = "Codec=$($Opt.CodecName) ISO=$iso FLog2=$isFlog2 Range=$rangeStr EV=$evText VBV=$vbvText Chroma=$(Format-Chroma $chroma) Speed=$(Format-Num $speed '0.###')x Audio=$audioText"
             Log ("{0} -> {1} | saved {2}% ({3} -> {4} MB) | CRF={5} Grain={6} VBV={7} EV={8} | Heat {9}" -f $nameOnly, $outPath, $ratio, [math]::Round($origSizeMB, 1), [math]::Round($newSizeMB, 1), $crf, $grain, $vbvText, $evText, $heat)
             if ($Opt.CsvEnabled) {
                 try { Add-Content -Encoding UTF8 -LiteralPath $Opt.CsvPath ("`"$nameOnly`",$iso,$isFlog2,$crf,$grain,$origBitrate,$([math]::Round($origSizeMB,2)),$([math]::Round($newSizeMB,2)),$ratio,$heat,`"$notes`"") }
@@ -2018,6 +2035,20 @@ $Xaml = @'
                 <Grid>
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Chroma subsampling"/>
+                    <TextBlock x:Name="txtChromaHint" Style="{StaticResource Caption}" Margin="0,2,12,0"/>
+                  </StackPanel>
+                  <ComboBox x:Name="cmbChroma" Grid.Column="1" Width="150" VerticalAlignment="Center" ToolTip="How much colour detail the output keeps">
+                    <ComboBoxItem Content="4:2:0" IsSelected="True"/>
+                    <ComboBoxItem Content="4:2:2"/>
+                    <ComboBoxItem Content="4:4:4"/>
+                    <ComboBoxItem Content="Same as source"/>
+                  </ComboBox>
+                </Grid>
+                <Rectangle Style="{StaticResource DividerLine}"/>
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center">
                     <TextBlock Text="Quality target"/>
                     <TextBlock x:Name="txtTargetHint" Style="{StaticResource Caption}" Margin="0,2,12,0"/>
                   </StackPanel>
@@ -2389,8 +2420,15 @@ function Update-QueueState {
 
 # Everything a measured CRF depends on; a per-clip result is only reused when this matches
 function Get-LookKey {
-    "{0}|{1}|{2}|{3}|{4}|{5}" -f (Get-Codec), ([math]::Round($sldEv.Value, 1)).ToString($inv), (Get-CurrentLut), $cmbGrain.SelectedIndex, [bool]$chkAutoGrain.IsChecked, (Get-Speed).ToString($inv)
+    $key = "{0}|{1}|{2}|{3}|{4}|{5}" -f (Get-Codec), ([math]::Round($sldEv.Value, 1)).ToString($inv), (Get-CurrentLut), $cmbGrain.SelectedIndex, [bool]$chkAutoGrain.IsChecked, (Get-Speed).ToString($inv)
+    # Chroma changes the bitrate a CRF gives; 4:2:0 adds nothing so results from before the option still match
+    $c = Get-EffectiveChroma
+    if ($c -ne '420') { $key += "|$c" }
+    return $key
 }
+$ChromaValues = @('420', '422', '444', 'source')
+function Get-Chroma { $ChromaValues[[math]::Max(0, $cmbChroma.SelectedIndex)] }
+function Get-EffectiveChroma { if ((Get-Codec) -eq 'av1') { '420' } else { Get-Chroma } }
 $SpeedSteps = @(0.125, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0, 8.0)
 function Get-Speed { $SpeedSteps[[math]::Max(0, $cmbSpeed.SelectedIndex)] }
 function Get-CurrentMusic {
@@ -2452,6 +2490,20 @@ function Update-CodecUi {
         $txtCodecHint.ToolTip = $null
         $txtCrfHint.Text = 'Lower is better (0-51). Auto picks 16-24 from noise, motion and ISO.'
     }
+    Update-ChromaUi
+}
+
+function Update-ChromaUi {
+    $isAv1 = (Get-Codec) -eq 'av1'
+    $cmbChroma.IsEnabled = -not $isAv1
+    $txtChromaHint.Text = if ($isAv1) { 'AV1 (SVT-AV1) only encodes 4:2:0, so AV1 files are 4:2:0 whatever is chosen here.' } else {
+        switch (Get-Chroma) {
+            '422'    { 'More colour detail for grading and keying. Files are usually a little larger; some phones, TVs and browsers can''t play it.' }
+            '444'    { 'Full colour detail, for editing and archiving. Files are usually a little larger; many players can''t play it.' }
+            'source' { 'Matches each clip: 4:2:2 from most recent cameras. Never adds detail the clip doesn''t have.' }
+            default  { 'Plays everywhere. Colour at half resolution, which isn''t visible in normal viewing.' }
+        }
+    }
 }
 
 function Update-OutputPreview {
@@ -2495,7 +2547,7 @@ function Save-Settings {
             LutPath = $script:LutPath; LutEnabled = [bool]$chkLut.IsChecked
             Codec = (Get-Codec); AutoCrf = [bool]$chkAutoCrf.IsChecked; CrfHevc = $(if ((Get-Codec) -eq 'hevc') { $txtCrf.Text } else { $script:CrfByCodec.hevc }); CrfAv1 = $(if ((Get-Codec) -eq 'av1') { $txtCrf.Text } else { $script:CrfByCodec.av1 })
             AutoGrain = [bool]$chkAutoGrain.IsChecked; GrainLevel = $cmbGrain.SelectedIndex; QualityTarget = (Get-QualityTarget); ScheduleTime = $txtStartTime.Text.Trim(); AudioEnabled = [bool]$chkAudio.IsChecked; NormalizeAudio = [bool]$chkNormalize.IsChecked
-            VbrEnabled = [bool]$chkVbr.IsChecked; MaxRate = $txtMaxRate.Text
+            VbrEnabled = [bool]$chkVbr.IsChecked; MaxRate = $txtMaxRate.Text; Chroma = (Get-Chroma)
             OutputMode = (Get-OutputMode); OutputFolder = $txtOutFolder.Text.Trim(); Subfolder = $txtSubfolder.Text
             CsvEnabled = [bool]$chkCsv.IsChecked; CsvPath = $script:CsvPath
         }
@@ -2510,7 +2562,7 @@ function Import-SettingsCore {
     $script:Loading = $true
     $chkLut.IsChecked = $false; $chkAutoCrf.IsChecked = $false; $txtCrf.Text = '21'
     $chkAutoGrain.IsChecked = $false; $cmbGrain.SelectedIndex = 0
-    $chkVbr.IsChecked = $true; $txtMaxRate.Text = '35'
+    $chkVbr.IsChecked = $true; $txtMaxRate.Text = '35'; $cmbChroma.SelectedIndex = 0
     $rbSource.IsChecked = $true; $txtOutFolder.Text = ''; $txtSubfolder.Text = 'From FFmpeg'
     $chkCsv.IsChecked = $false; $txtStartTime.Text = '04:00'
     if (-not (Test-Path -LiteralPath $SettingsPath)) { return }
@@ -2528,6 +2580,7 @@ function Import-SettingsCore {
         $chkNormalize.IsChecked = [bool]$s.NormalizeAudio
         if ($null -ne $s.GrainLevel -and [int]$s.GrainLevel -ge 0 -and [int]$s.GrainLevel -le 2) { $cmbGrain.SelectedIndex = [int]$s.GrainLevel }
         $chkVbr.IsChecked = [bool]$s.VbrEnabled; if ($s.MaxRate) { $txtMaxRate.Text = $s.MaxRate }
+        $ci = [array]::IndexOf($ChromaValues, [string]$s.Chroma); if ($ci -ge 0) { $cmbChroma.SelectedIndex = $ci }
         if ($s.OutputMode -eq 'custom') { $rbCustom.IsChecked = $true }
         if ($null -ne $s.OutputFolder) { $txtOutFolder.Text = $s.OutputFolder }
         if ($null -ne $s.Subfolder) { $txtSubfolder.Text = $s.Subfolder }
@@ -2838,6 +2891,7 @@ function Get-RunOptions([switch]$Analysis) {
 
     $o.Codec = Get-Codec
     $o.CodecName = if ($o.Codec -eq 'av1') { 'AV1' } else { 'HEVC' }
+    $o.Chroma = Get-EffectiveChroma
     $o.Ext = Get-OutputExt
     $maxCrf = if ($o.Codec -eq 'av1') { 63 } else { 51 }
     $crf = 0
@@ -3118,6 +3172,7 @@ $chkLut.Add_Checked({ Request-PreviewUpdate; Update-OverrideNotes })
 $chkLut.Add_Unchecked({ Request-PreviewUpdate; Update-OverrideNotes })
 $cmbGrain.Add_SelectionChanged({ Update-OverrideNotes })
 $cmbQualityTarget.Add_SelectionChanged({ Update-Enablement })
+$cmbChroma.Add_SelectionChanged({ Update-ChromaUi; Update-OverrideNotes })
 $sldEv.Add_ValueChanged({ Update-EvLabel; Request-PreviewUpdate; Update-OverrideNotes })
 $sldEv.Add_MouseDoubleClick({ $sldEv.Value = 0 })
 $btnEvReset.Add_Click({ $sldEv.Value = 0 })
