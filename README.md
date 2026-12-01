@@ -4,7 +4,7 @@
 
 A Windows and Mac app that turns large in-camera video files into compact, high-quality 10-bit HEVC (H.265) or AV1 files — with a live LUT and exposure adjustment preview, a batch queue, full metadata cloning and a built-in analyser that measures your own footage to suggest encoder settings.
 
-It was built around Fujifilm footage (X-H2S 6.2K open gate, X-T5 6.2K/4K, F-Log2) but works with any `.MOV` or `.MP4` that FFmpeg can read. Both versions use the same encoder settings, analyser and settings file format.
+It was built around Fujifilm footage (X-H2S 6.2K open gate, X-T5 6.2K/4K, F-Log2) but works with any `.MOV`, `.MP4` or (on Windows) `.MKV` that FFmpeg can read. Both versions use the same encoder settings, analyser and settings file format.
 
 ![Demo: an F-Log clip is previewed, graded with a LUT and an exposure tweak, then encoded](assets/demo.gif)
 
@@ -160,6 +160,7 @@ source -> exposure (lutyuv, 10-bit) -> LUT (lut3d, 10-bit RGB) -> full-to-limite
 - Bitrate cap: `-maxrate <cap> -bufsize <2x cap>` (both codecs).
 - Chroma (HEVC, Windows): `-pix_fmt yuv420p10le`, `yuv422p10le` or `yuv444p10le`; 4:2:2 and 4:4:4 use the Main 4:2:2 10 / Main 4:4:4 10 profiles, which some phones, TVs and browsers can't play. *Same as source* follows each clip (RGB counts as 4:4:4). SVT-AV1 only encodes 4:2:0. VMAF only measures luma, so the analyser's scores don't change with chroma, but its test encodes use the chosen chroma so the bitrates and caps it suggests do.
 - Audio: AAC 320 kb/s stereo. Speed changes use `atempo` (pitch preserved). Normalise measures with `loudnorm` first, then applies it in linear mode (`I=-16:TP=-1.5:LRA=11`). A music file is looped with `-stream_loop`, faded out over the last 2 seconds (less on very short clips) and cut to the video length.
+- MKV input (Windows): only the first video and first audio track are used (subtitles and attachments are dropped), and chapters are kept unless the clip is trimmed or its speed changes. The output is still `.MOV` or `.MP4`. The capture date comes from the file's own date (`DateUTC`) when it has one; many recorders, including OBS, don't write it. Recordings that were never finalised, such as after a crash, work too: the app scans them for their length.
 - Camera settings (Windows): the maker notes that hold them can't be written into a video, so they're stored as QuickTime keys named `io.github.alex-mcdermott.ive.<setting>` (for example `film-simulation`, `picture-control`, `white-balance`), defined by a small ExifTool config the app writes at run time. Any ExifTool or `ffprobe` shows them. The look is also written to the comment and description fields; Explorer shows it as the comment of `.MP4` files (Windows shows no comments for `.MOV`). Tested with Fujifilm (X-H2S, X-T3) and Nikon (Z f) files; Canon Picture Style, Panasonic Photo Style, Sony Creative Style and OM System Picture Mode are read the same way where ExifTool finds them.
 - On Mac, the range step uses FFmpeg's built-in `scale` filter when `zscale` isn't available, and every encode adds `setparams=color_primaries=bt709:color_trc=bt709`, because FFmpeg 7.1 and later otherwise leave the primaries and transfer of untagged sources as "unknown".
 

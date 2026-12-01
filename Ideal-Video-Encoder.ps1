@@ -341,13 +341,40 @@ $CoreScript = {
             return $false  # unknown -> assume limited (safe)
         } catch { return $false }
     }
-    function Get-Duration([string]$path){
-        try { return (Invoke-Hidden 'ffprobe' @('-v','error','-show_entries','format=duration','-of','default=nk=1:nw=1', $path)) -as [double] } catch { return 0 }
+    # -Scan also reads the whole file for the last video timestamp when the container has no duration (an .MKV
+    # recording that was never finalised, e.g. after a crash). Slow on big files, so the UI doesn't use it.
+    function Get-Duration([string]$path, [switch]$Scan){
+        try {
+            $d = (Invoke-Hidden 'ffprobe' @('-v','error','-show_entries','format=duration','-of','default=nk=1:nw=1', $path)) -as [double]
+            if ($d -gt 0 -or -not $Scan) { return $d }
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $first = $null; $last = 0.0; $t = 0.0
+            foreach ($l in (Invoke-Hidden 'ffprobe' @('-v','error','-select_streams','v:0','-show_entries','packet=pts_time','-of','csv=p=0', $path))) {
+                if (-not [double]::TryParse($l.Trim(','), [System.Globalization.NumberStyles]::Float, $inv, [ref]$t)) { continue }
+                if ($null -eq $first -or $t -lt $first) { $first = $t }
+                if ($t -gt $last) { $last = $t }
+            }
+            if ($null -eq $first) { return 0 }
+            $fr = Get-FrameRate $path
+            return $last - $first + $fr[1] / $fr[0]
+        } catch { return 0 }
+    }
+    # Video bitrate in bps; $null if unknown. Matroska has no per-stream bitrate, so fall back to the statistics tag
+    # mkvmerge writes, then to the whole file's bitrate (which includes audio).
+    function Get-VideoBitrate([string]$path){
+        try {
+            $v = @{}
+            foreach ($l in (Invoke-Hidden 'ffprobe' @('-v','error','-select_streams','v:0','-show_entries','stream=bit_rate:stream_tags=BPS,BPS-eng:format=bit_rate','-of','flat', $path))) {
+                if ($l -match '^(streams|format)\..*?(bit_rate|BPS)[^=]*="?(\d+)"?$') { $v[$matches[1] + $matches[2]] = [double]$matches[3] }
+            }
+            foreach ($k in 'streamsbit_rate', 'streamsBPS', 'formatbit_rate') { if ($v[$k] -gt 0) { return $v[$k] } }
+        } catch {}
+        return $null
     }
     function Complexity-Score([string]$path){
         try{
             $dur = Get-Duration $path
-            $br  = (Invoke-Hidden 'ffprobe' @('-v','error','-select_streams','v:0','-show_entries','stream=bit_rate','-of','default=nk=1:nw=1', $path)) -as [double]
+            $br  = Get-VideoBitrate $path
             if($dur -le 0){ return 0 }
             return $br / $dur  # proxy for content complexity
         } catch { return 0 }
@@ -583,10 +610,10 @@ $CoreScript = {
     # encode with (label, percent); $OnPoint after each with (point, label). -Compare also scores $Opt's own CRF/cap.
     function Find-QualityCrf([string]$file, [hashtable]$Opt, [double]$Target, $Sync, [string]$tmp, [int]$Id = 0,
                              [scriptblock]$OnTest, [scriptblock]$OnPoint, [switch]$Compare) {
-        $dur = Get-Duration $file
+        $dur = Get-Duration $file -Scan
         if (-not ($dur -gt 0)) { throw 'could not read the clip duration' }
         $isFull = [bool](Get-VideoRangeFull $file)
-        $probe = Invoke-Hidden 'ffprobe' @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,bit_rate:format=bit_rate', '-of', 'default=nw=1', $file)
+        $probe = Invoke-Hidden 'ffprobe' @('-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'default=nw=1', $file)
         $info = @{}; foreach ($l in $probe) { $kv = $l -split '=', 2; if (-not $info.ContainsKey($kv[0])) { $info[$kv[0]] = $kv[1] } }
 
         # Grain: manual level, or the auto rule from ISO / F-Log2 (no noise pass here, to save time)
@@ -649,7 +676,7 @@ $CoreScript = {
         return [pscustomobject]@{
             Crf = $best.Crf; Cap = $cap; Grain = $grain; Met = $met; Best = $best; Current = $current
             Points = @($points.Values | Where-Object { $_.Cap -eq 0 } | Sort-Object Crf)
-            Width = $info['width']; Height = $info['height']; SourceMbps = ([double]($info['bit_rate'] -as [double])) / 1e6
+            Width = $info['width']; Height = $info['height']; SourceMbps = [double](Get-VideoBitrate $file) / 1e6
             Samples = $starts.Count; SampleLength = $segLen
         }
     }
@@ -707,11 +734,12 @@ $WorkerScript = {
             $outDir = Resolve-OutputDir $file $Opt.OutputMode $Opt.OutputFolder $Opt.Subfolder
             if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 
-            # Never overwrite the source itself, or an earlier output from this run (same names from two cards)
+            # Never overwrite a clip in the queue (clip.mkv and clip.mov side by side both become clip.MOV), or an
+            # earlier output from this run (same names from two cards)
             $ext = $Opt.Ext
             $n = 1
             $outPath = Join-Path $outDir "$base$ext"
-            while ($outPath -ieq $file -or $usedOut.ContainsKey($outPath.ToLowerInvariant())) { $n++; $outPath = Join-Path $outDir ("{0}_{1}{2}" -f $base, $n, $ext) }
+            while ($Jobs -contains $outPath -or $usedOut.ContainsKey($outPath.ToLowerInvariant())) { $n++; $outPath = Join-Path $outDir ("{0}_{1}{2}" -f $base, $n, $ext) }
             $usedOut[$outPath.ToLowerInvariant()] = $true
 
             Set-Clip $file 'Analyzing' 'active' 0 $null
@@ -816,7 +844,7 @@ $WorkerScript = {
 
             # Durations: source time after trim, then output time after the speed change
             $speed = if ($Opt.Speed) { [double]$Opt.Speed } else { 1.0 }
-            $srcDur = Get-Duration $file
+            $srcDur = Get-Duration $file -Scan
             $targetDuration = $srcDur
             if ($null -ne $Opt.TrimStart -and $null -ne $Opt.TrimEnd) { $targetDuration = $Opt.TrimEnd - $Opt.TrimStart }
             elseif ($null -ne $Opt.TrimEnd)   { $targetDuration = $Opt.TrimEnd }
@@ -867,6 +895,8 @@ $WorkerScript = {
                 if ($af.Count) { $audioArgs += "-af", ($af -join ",") }
                 if ($useMusic) { $audioArgs += "-shortest", "-t", (Format-Num $outDuration '0.###') }
             }
+            # Chapters (common in .MKV) are kept only where they still line up with the output
+            if ($speed -ne 1 -or $null -ne $Opt.TrimStart -or $null -ne $Opt.TrimEnd) { $map += "-map_chapters", "-1" }
             $ffArgs += $vfArgs + $map
             if ($speed -ne 1) { $detailBase += " $dot $(Format-Num $speed '0.###')x" }
             if ($audioText -ne 'clip audio') { $detailBase += " $dot $audioText" }
@@ -927,6 +957,7 @@ $WorkerScript = {
                 '-UserData:DateTimeOriginal',
                 '-EXIF:DateTimeOriginal',
                 '-XMP:DateTimeOriginal',
+                '-Matroska:DateTimeOriginal',
                 $file)
             $chosen = $null
             foreach ($tl in $timeSource) {
@@ -941,7 +972,7 @@ $WorkerScript = {
             $exifArgs1 = @(
                 "-api","QuickTimeUTC=1",
                 "-TagsFromFile",$file,
-                "-All", "-makernotes", "-make", "-model",
+                "-All", "--Matroska:Encoder", "-makernotes", "-make", "-model",   # not the source's own encoder
 
                 # Core Make/Model. Keys (Apple's own group) must come after QuickTime:Make/Model, which would
                 # otherwise override it; with this order all of Keys, UserData and XMP get them.
@@ -973,6 +1004,7 @@ $WorkerScript = {
 
                 # Time and Location Data
                 "-Keys:GPSCoordinates<Composite:GPSPosition",
+                "-Keys:CreationDate<Matroska:DateTimeOriginal",
                 "-Keys:CreationDate<XMP:DateTimeOriginal",
                 "-Keys:CreationDate<EXIF:DateTimeOriginal",
                 "-QuickTime:CreateDate<DateTimeOriginal",
@@ -1034,7 +1066,7 @@ $WorkerScript = {
             # Sizes + log
             $origSizeMB  = ((Get-Item -LiteralPath $file).Length / 1MB)
             $newSizeMB   = ((Get-Item -LiteralPath $outPath).Length / 1MB)
-            $origBitrate = (Invoke-Hidden 'ffprobe' @('-v','error','-select_streams','v:0','-show_entries','stream=bit_rate','-of','default=nk=1:nw=1', $file)) -as [double]
+            $origBitrate = Get-VideoBitrate $file
             $ratio = 0; if ($origSizeMB -gt 0) { $ratio = [math]::Round((1 - ($newSizeMB / $origSizeMB)) * 100, 1) }
             $rangeStr = if ($isFull) { 'full' } else { 'video' }
             $notes = "Codec=$($Opt.CodecName) ISO=$iso FLog2=$isFlog2 Range=$rangeStr EV=$evText VBV=$vbvText Chroma=$(Format-Chroma $chroma) Speed=$(Format-Num $speed '0.###')x Audio=$audioText"
@@ -1869,7 +1901,7 @@ $Xaml = @'
                   <StackPanel x:Name="pnlEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" IsHitTestVisible="False">
                     <TextBlock Text="&#xE896;" Style="{StaticResource Icon}" FontSize="28" Foreground="{StaticResource Text3}" HorizontalAlignment="Center"/>
                     <TextBlock Text="Drop clips here" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,10,0,2"/>
-                    <TextBlock Text="or use Add clips. .MOV and .MP4, files or folders." Style="{StaticResource Caption}" HorizontalAlignment="Center"/>
+                    <TextBlock Text="or use Add clips. .MOV, .MP4 and .MKV, files or folders." Style="{StaticResource Caption}" HorizontalAlignment="Center"/>
                   </StackPanel>
                 </Grid>
               </TabItem>
@@ -2288,7 +2320,7 @@ try {
 $MpvNetDir = @((Join-Path $AppDir 'mpv.net'), $AppDir, (Join-Path $env:ProgramFiles 'mpv.net'), (Join-Path $env:LOCALAPPDATA 'Programs\mpv.net')) |
     Where-Object { Test-Path -LiteralPath (Join-Path $_ 'libmpv-2.dll') } | Select-Object -First 1
 if (-not $MpvNetDir) { $MpvNetDir = Join-Path $env:ProgramFiles 'mpv.net' }
-$VideoExt  = @('.mov', '.mp4')
+$VideoExt  = @('.mov', '.mp4', '.mkv')
 $SettingsPath = Join-Path $env:APPDATA 'Ideal Video Encoder\settings.json'
 # Carry settings over from the app's previous name
 $OldSettingsPath = Join-Path $env:APPDATA 'Fujifilm Video Compressor\settings.json'
@@ -3118,7 +3150,7 @@ $pump.Add_Tick({
 # ========== Events ==========
 $btnAdd.Add_Click({
     $dlg = New-Object Microsoft.Win32.OpenFileDialog
-    $dlg.Filter = 'Video clips (*.mov;*.mp4)|*.mov;*.mp4|All files (*.*)|*.*'
+    $dlg.Filter = 'Video clips (*.mov;*.mp4;*.mkv)|*.mov;*.mp4;*.mkv|All files (*.*)|*.*'
     $dlg.Multiselect = $true
     $dlg.Title = 'Add clips'
     if ($dlg.ShowDialog($window)) { Add-QueueFiles $dlg.FileNames }
